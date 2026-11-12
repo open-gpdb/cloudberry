@@ -85,6 +85,13 @@ SELECT count(*), sum(a), sum(b), sum(length(payload)) FROM part_layout;
 SELECT count(*) FROM part_layout_rowtype;
 RESET optimizer;
 
+-- Check storage settings on root-created and independently restored leaves.
+CREATE VIEW part_layout_storage_check AS
+    SELECT bool_and(a.attstorage = 'e') AS storage_preserved
+    FROM pg_attribute a JOIN pg_inherits i ON i.inhrelid = a.attrelid
+    WHERE i.inhparent = 'part_layout'::regclass AND a.attname = 'payload';
+SELECT * FROM part_layout_storage_check;
+
 -- Reserve colliding partition array names in target creation order.
 -- Both levels include a DEFAULT partition; exchanged leaves already have arrays.
 CREATE TABLE part_array_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (k int, p int, r int)

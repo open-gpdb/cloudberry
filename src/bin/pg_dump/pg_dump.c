@@ -18165,6 +18165,213 @@ appendLegacyTemplates(Archive *fout, const TableInfo *tbinfo, PQExpBuffer q)
 	destroyPQExpBuffer(query);
 }
 
+/* Restore storage settings of legacy children whose own DDL is suppressed. */
+static void
+dumpLegacyPartitionColumnStorage(Archive *fout, const TableInfo *tbinfo,
+								PQExpBuffer q)
+{
+	PQExpBuffer query = createPQExpBuffer();
+	PGresult   *res;
+
+	/* Materialize the GP6 partition selection before attribute joins. */
+	appendPQExpBuffer(query,
+		"WITH children AS ("
+		"SELECT child.oid, child.relnamespace, child.relname "
+		"FROM pg_catalog.pg_partition p "
+		"JOIN pg_catalog.pg_partition_rule r ON r.paroid = p.oid "
+		"JOIN pg_catalog.pg_class child ON child.oid = r.parchildrelid "
+		"WHERE p.parrelid = '%u'::pg_catalog.oid AND NOT p.paristemplate "
+		"  AND child.relstorage IN ('h', 'a', 'c') "
+		"  AND child.relnamespace = '%u'::pg_catalog.oid "
+		") SELECT n.nspname, child.relname, a.attname, "
+		"       CASE a.attstorage WHEN 'p' THEN 'PLAIN' "
+		"            WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' "
+		"            WHEN 'x' THEN 'EXTENDED' END "
+		"FROM children child "
+		"JOIN pg_catalog.pg_namespace n ON n.oid = child.relnamespace "
+		"JOIN pg_catalog.pg_attribute a ON a.attrelid = child.oid "
+		"JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
+		"WHERE a.attnum > 0 AND NOT a.attisdropped "
+		"  AND a.attstorage <> t.typstorage "
+		"ORDER BY child.oid, a.attnum",
+		tbinfo->dobj.catId.oid, tbinfo->dobj.namespace->dobj.catId.oid);
+	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
+
+	for (int i = 0; i < PQntuples(res); i++)
+	{
+		if (PQgetisnull(res, i, 3))
+			fatal("unrecognized column storage for table %s",
+					 fmtQualifiedId(PQgetvalue(res, i, 0), PQgetvalue(res, i, 1)));
+		appendPQExpBuffer(q, "ALTER TABLE ONLY %s ALTER COLUMN ",
+						  fmtQualifiedId(PQgetvalue(res, i, 0), PQgetvalue(res, i, 1)));
+		appendPQExpBuffer(q, "%s SET STORAGE %s;\n",
+						  fmtId(PQgetvalue(res, i, 2)), PQgetvalue(res, i, 3));
+	}
+
+	PQclear(res);
+	destroyPQExpBuffer(query);
+}
+
+/*
+ * Legacy partition definitions omit dropped columns.  Their placeholders
+ * inherit the root's encoding, which need not describe the child's data files.
+ * Restore the child's own encoding before any binary-upgraded files are read.
+ */
+static void
+dumpLegacyPartitionDroppedEncodings(Archive *fout, const TableInfo *tbinfo,
+								   PQExpBuffer q)
+{
+	PQExpBuffer query = createPQExpBuffer();
+	PGresult   *res;
+
+	/* Avoid rescanning the GP6 partition catalogs for each encoding row. */
+	appendPQExpBuffer(query,
+		"WITH children AS (SELECT child.oid "
+		"FROM pg_catalog.pg_partition p "
+		"JOIN pg_catalog.pg_partition_rule r ON r.paroid = p.oid "
+		"JOIN pg_catalog.pg_class child ON child.oid = r.parchildrelid "
+		"WHERE p.parrelid = '%u'::pg_catalog.oid AND NOT p.paristemplate "
+		"  AND child.relstorage = 'c' "
+		") SELECT child.oid, e.attnum, e.attoptions FROM children child "
+		"JOIN pg_catalog.pg_attribute_encoding e ON e.attrelid = child.oid "
+		"JOIN pg_catalog.pg_attribute a "
+		"  ON a.attrelid = e.attrelid AND a.attnum = e.attnum "
+		"WHERE a.attnum > 0 AND a.attisdropped "
+		"ORDER BY child.oid, e.attnum",
+		tbinfo->dobj.catId.oid);
+	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
+
+	if (PQntuples(res) > 0)
+	{
+		PQExpBuffer body = createPQExpBuffer();
+
+		/* A missing placeholder catalog row must abort the restore. */
+		appendPQExpBufferStr(body,
+			"DECLARE\n  repaired_oid pg_catalog.oid;\nBEGIN\n");
+		appendPQExpBufferStr(q,
+			"\n-- For binary upgrade, preserve dropped partition column encodings.\n"
+			"SET allow_system_table_mods = true;\n");
+		for (int i = 0; i < PQntuples(res); i++)
+		{
+			appendPQExpBufferStr(body,
+				"UPDATE pg_catalog.pg_attribute_encoding SET attoptions = ");
+			if (PQgetisnull(res, i, 2))
+				appendPQExpBufferStr(body, "NULL");
+			else
+				appendStringLiteralAH(body, PQgetvalue(res, i, 2), fout);
+			appendPQExpBuffer(body,
+				"::pg_catalog.text[] WHERE attrelid = '%u'::pg_catalog.oid "
+				"AND attnum = %d RETURNING attrelid INTO STRICT repaired_oid;\n",
+				atooid(PQgetvalue(res, i, 0)), atoi(PQgetvalue(res, i, 1)));
+		}
+		appendPQExpBufferStr(body, "END\n");
+		appendPQExpBufferStr(q, "DO ");
+		appendStringLiteralDQ(q, body->data, "upgrade");
+		appendPQExpBufferStr(q, ";\n");
+		destroyPQExpBuffer(body);
+		appendPQExpBufferStr(q, "RESET allow_system_table_mods;\n");
+	}
+
+	PQclear(res);
+	destroyPQExpBuffer(query);
+}
+
+/*
+ * A legacy child can omit an option that was explicitly set on its root.  The
+ * partition DDL then inherits the root's value instead of the child's effective
+ * default.  Restore both representations without ALTER TABLE SET, which would
+ * rewrite the empty AO relation and replace its preassigned auxiliary OIDs.
+ * Intermediate parents retain only reloptions in the target catalogs.
+ */
+static void
+dumpLegacyPartitionAOOptions(Archive *fout, const TableInfo *tbinfo,
+							 PQExpBuffer q)
+{
+	PQExpBuffer query = createPQExpBuffer();
+	PGresult   *res;
+
+	/*
+	 * Select the relevant children before joining pg_appendonly.  On GP6, the
+	 * four-catalog join can badly underestimate the partition selection and
+	 * repeatedly scan the partition catalogs for each AO relation.  The CTE
+	 * gives the planner a separate child-selection subquery without changing
+	 * its rows or the order of the stored options.
+	 */
+	appendPQExpBuffer(query,
+		"WITH children AS ("
+		"SELECT child.oid, child.reloptions, "
+		"       NOT EXISTS (SELECT 1 FROM pg_catalog.pg_partition deeper "
+		"                   WHERE deeper.parrelid = p.parrelid "
+		"                     AND deeper.parlevel = p.parlevel + 1 "
+		"                     AND NOT deeper.paristemplate) AS is_leaf "
+		"FROM pg_catalog.pg_partition p "
+		"JOIN pg_catalog.pg_partition_rule r ON r.paroid = p.oid "
+		"JOIN pg_catalog.pg_class child ON child.oid = r.parchildrelid "
+		"WHERE p.parrelid = '%u'::pg_catalog.oid AND NOT p.paristemplate "
+		"  AND child.relstorage IN ('a', 'c') "
+		"  AND child.relnamespace = '%u'::pg_catalog.oid "
+		") SELECT child.oid, ao.blocksize, ao.compresslevel, ao.checksum, "
+		"       ao.compresstype, "
+		"       ARRAY(SELECT opt FROM unnest(child.reloptions) "
+		"             WITH ORDINALITY AS options(opt, ord) "
+		"             WHERE split_part(opt, '=', 1) NOT IN ('appendonly', 'orientation') "
+		"             ORDER BY ord), child.is_leaf "
+		"FROM children child "
+		"LEFT JOIN pg_catalog.pg_appendonly ao ON ao.relid = child.oid "
+		"WHERE NOT child.is_leaf OR ao.relid IS NOT NULL "
+		"ORDER BY child.oid",
+		tbinfo->dobj.catId.oid, tbinfo->dobj.namespace->dobj.catId.oid);
+	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
+
+	if (PQntuples(res) > 0)
+	{
+		PQExpBuffer body = createPQExpBuffer();
+
+		/* A missing placeholder catalog row must abort the restore. */
+		appendPQExpBufferStr(body,
+			"DECLARE\n  repaired_oid pg_catalog.oid;\nBEGIN\n");
+		appendPQExpBufferStr(q,
+			"\n-- For binary upgrade, preserve each AO partition's storage defaults.\n"
+			"SET allow_system_table_mods = true;\n");
+		for (int i = 0; i < PQntuples(res); i++)
+		{
+			Oid child = atooid(PQgetvalue(res, i, 0));
+
+			if (PQgetvalue(res, i, 6)[0] == 't')
+			{
+				appendPQExpBuffer(body,
+					"UPDATE pg_catalog.pg_appendonly SET blocksize = %d, "
+					"compresslevel = %d, checksum = %s, compresstype = ",
+					atoi(PQgetvalue(res, i, 1)), atoi(PQgetvalue(res, i, 2)),
+					PQgetvalue(res, i, 3)[0] == 't' ? "true" : "false");
+				appendStringLiteralAH(body, PQgetvalue(res, i, 4), fout);
+				appendPQExpBuffer(body, " WHERE relid = '%u'::pg_catalog.oid "
+					"RETURNING relid INTO STRICT repaired_oid;\n", child);
+			}
+
+			/* Updating pg_class also invalidates the cached rd_appendonly. */
+			appendPQExpBufferStr(body,
+				"UPDATE pg_catalog.pg_class SET reloptions = ");
+			if (strcmp(PQgetvalue(res, i, 5), "{}") == 0)
+				appendPQExpBufferStr(body, "NULL");
+			else
+				appendStringLiteralAH(body, PQgetvalue(res, i, 5), fout);
+			appendPQExpBuffer(body,
+				"::pg_catalog.text[] WHERE oid = '%u'::pg_catalog.oid "
+				"RETURNING oid INTO STRICT repaired_oid;\n", child);
+		}
+		appendPQExpBufferStr(body, "END\n");
+		appendPQExpBufferStr(q, "DO ");
+		appendStringLiteralDQ(q, body->data, "upgrade");
+		appendPQExpBufferStr(q, ";\n");
+		destroyPQExpBuffer(body);
+		appendPQExpBufferStr(q, "RESET allow_system_table_mods;\n");
+	}
+
+	PQclear(res);
+	destroyPQExpBuffer(query);
+}
+
 /* Replace a root-created placeholder using its normalized target bound. */
 static void
 wrapLegacyPartition(Archive *fout, const TableInfo *tbinfo,
@@ -19250,6 +19457,14 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		binary_upgrade_extension_member(q, &tbinfo->dobj,
 										reltypename, qrelname,
 										tbinfo->dobj.namespace->dobj.name);
+
+	if (dopt->binary_upgrade && tbinfo->parparent &&
+		fout->remoteVersion / 100 == GPDB6_MAJOR_PGVERSION / 100)
+	{
+		dumpLegacyPartitionColumnStorage(fout, tbinfo, q);
+		dumpLegacyPartitionDroppedEncodings(fout, tbinfo, q);
+		dumpLegacyPartitionAOOptions(fout, tbinfo, q);
+	}
 
 	if (tbinfo->legacy_part_recreate ||
 		(dopt->binary_upgrade && tbinfo->parrelid && tbinfo->relstorage == 'x'))
