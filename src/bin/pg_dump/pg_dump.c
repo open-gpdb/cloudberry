@@ -234,6 +234,8 @@ static int	findSecLabels(Archive *fout, Oid classoid, Oid objoid,
 						  SecLabelItem **items);
 static void collectSecLabels(Archive *fout);
 static void dumpDumpableObject(Archive *fout, DumpableObject *dobj);
+static void dumpLegacyPartitionDefaults(Archive *fout, TableInfo *tables, int numTables,
+										DumpableObject **objects, int numObjects);
 static void dumpNamespace(Archive *fout, const NamespaceInfo *nspinfo);
 static void dumpExtension(Archive *fout, const ExtensionInfo *extinfo);
 static void dumpType(Archive *fout, const TypeInfo *tyinfo);
@@ -1164,13 +1166,31 @@ main(int argc, char **argv)
 	if (dopt.outputCreateDB)
 		dumpDatabase(fout);
 
+	bool legacy_partition_upgrade = dopt.binary_upgrade && !dopt.dataOnly &&
+		dopt.isGPbackend && fout->remoteVersion >= GPDB6_MAJOR_PGVERSION &&
+		fout->remoteVersion < GPDB7_MAJOR_PGVERSION;
 	int binfo_index = -1;
 	/* Now the rearrangeable objects. */
 	for (i = 0; i < numObjs; i++)
 	{
-		dumpDumpableObject(fout, dobjs[i]);
+		/*
+		 * Event triggers must not fire while child defaults are restored.
+		 * Binary upgrade creates empty extensions, so extension-owned event
+		 * triggers are restored individually and deferred here as well.
+		 */
+		if (!(legacy_partition_upgrade && dobjs[i]->objType == DO_EVENT_TRIGGER))
+			dumpDumpableObject(fout, dobjs[i]);
 		if (dobjs[i]->objType == DO_BINARY_UPGRADE)
 			binfo_index = i;
+	}
+
+	/* Child overrides must follow every root default, including separate ones. */
+	if (legacy_partition_upgrade)
+	{
+		dumpLegacyPartitionDefaults(fout, tblinfo, numTables, dobjs, numObjs);
+		for (i = 0; i < numObjs; i++)
+			if (dobjs[i]->objType == DO_EVENT_TRIGGER)
+				dumpDumpableObject(fout, dobjs[i]);
 	}
 
 	/* Amend the Oid preassignment TOC with the actual Oids gathered */
@@ -18369,6 +18389,159 @@ dumpLegacyPartitionAOOptions(Archive *fout, const TableInfo *tbinfo,
 	}
 
 	PQclear(res);
+	destroyPQExpBuffer(query);
+}
+
+/* Include separate defaults of a child and its ancestors in the restore order. */
+static void
+addLegacyDefaultDependencies(DumpableObject *dobj, const TableInfo *table)
+{
+	addObjectDependency(dobj, table->dobj.dumpId);
+	for (int i = 0; i < table->numatts; i++)
+		if (table->attrdefs && table->attrdefs[i])
+			addObjectDependency(dobj, table->attrdefs[i]->dobj.dumpId);
+	for (int i = 0; i < table->numParents; i++)
+		addLegacyDefaultDependencies(dobj, table->parents[i]);
+}
+
+/*
+ * Legacy partition DDL creates children with their root's defaults.  Some
+ * children have independent defaults (notably after EXCHANGE), or no default
+ * at all.  Their own CREATE TABLE is suppressed, and a separately dumped root
+ * default can overwrite even a reconstructed child's default.
+ *
+ * Emit the overrides after ordinary objects.  A real dump object retains the
+ * expression dependencies for BuildArchiveDependencies, including sequences,
+ * functions, and defaults postponed to resolve cycles.  SECTION_POST_DATA plus
+ * those dependencies also makes parallel pg_restore wait for their creation.
+ */
+static void
+dumpLegacyPartitionDefaults(Archive *fout, TableInfo *tables, int numTables,
+							DumpableObject **objects, int numObjects)
+{
+	PQExpBuffer query = createPQExpBuffer();
+	PQExpBuffer q = createPQExpBuffer();
+
+	for (int i = 0; i < numTables; i++)
+	{
+		TableInfo  *root = &tables[i];
+		PGresult   *res;
+		AttrDefInfo *repair;
+
+		if (!root->parparent ||
+			!(root->dobj.dump & DUMP_COMPONENT_DEFINITION))
+			continue;
+		/* Fence the partition selection before joining the attribute catalogs.
+		 * The second CTE also deparses each expression only once on GP6. */
+		printfPQExpBuffer(query,
+			"WITH children AS ("
+			"SELECT child.oid, child.relnamespace, child.relname "
+			"FROM pg_catalog.pg_partition p "
+			"JOIN pg_catalog.pg_partition_rule r ON r.paroid = p.oid "
+			"JOIN pg_catalog.pg_class child ON child.oid = r.parchildrelid "
+			"WHERE p.parrelid = '%u'::pg_catalog.oid AND NOT p.paristemplate "
+			"  AND child.relstorage IN ('h', 'a', 'c', 'x') "
+			"  AND child.relnamespace = '%u'::pg_catalog.oid "
+			"), defaults AS ("
+			"SELECT child.oid, n.nspname, child.relname, a.attnum, a.attname, "
+			"       ad.oid AS defoid, "
+			"       pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS expression, "
+			"       pg_catalog.pg_get_expr(rootad.adbin, rootad.adrelid) AS rootexpression "
+			"FROM children child "
+			"JOIN pg_catalog.pg_namespace n ON n.oid = child.relnamespace "
+			"JOIN pg_catalog.pg_attribute a ON a.attrelid = child.oid "
+			"JOIN pg_catalog.pg_attribute rootattr "
+			"  ON rootattr.attrelid = '%u'::pg_catalog.oid AND rootattr.attname = a.attname "
+			"LEFT JOIN pg_catalog.pg_attrdef ad "
+			"  ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
+			"LEFT JOIN pg_catalog.pg_attrdef rootad "
+			"  ON rootad.adrelid = rootattr.attrelid AND rootad.adnum = rootattr.attnum "
+			"WHERE a.attnum > 0 AND NOT a.attisdropped "
+			"  AND rootattr.attnum > 0 AND NOT rootattr.attisdropped "
+			") SELECT oid, nspname, relname, attname, defoid, expression "
+			"FROM defaults WHERE expression IS DISTINCT FROM rootexpression "
+			"ORDER BY oid, attnum",
+			root->dobj.catId.oid, root->dobj.namespace->dobj.catId.oid,
+			root->dobj.catId.oid);
+		res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
+		if (PQntuples(res) == 0)
+		{
+			PQclear(res);
+			continue;
+		}
+
+		repair = pg_malloc0(sizeof(AttrDefInfo));
+		repair->dobj.objType = DO_ATTRDEF;
+		repair->dobj.catId = nilCatalogId;
+		AssignDumpId(&repair->dobj);
+		repair->dobj.name = pg_strdup(root->dobj.name);
+		repair->dobj.namespace = root->dobj.namespace;
+		repair->dobj.dump = DUMP_COMPONENT_DEFINITION;
+		repair->adtable = root;
+		addLegacyDefaultDependencies(&repair->dobj, root);
+		resetPQExpBuffer(q);
+		resetPQExpBuffer(query);
+		for (int j = 0; j < PQntuples(res); j++)
+		{
+			TableInfo  *child = findTableByOid(atooid(PQgetvalue(res, j, 0)));
+
+			if (!child)
+				fatal("could not find legacy partition %s", PQgetvalue(res, j, 2));
+			addLegacyDefaultDependencies(&repair->dobj, child);
+			appendPQExpBuffer(q, "ALTER TABLE ONLY %s ALTER COLUMN ",
+				fmtQualifiedId(PQgetvalue(res, j, 1), PQgetvalue(res, j, 2)));
+			appendPQExpBuffer(q, "%s ", fmtId(PQgetvalue(res, j, 3)));
+			if (PQgetisnull(res, j, 5))
+				appendPQExpBufferStr(q, "DROP DEFAULT;\n");
+			else
+			{
+				appendPQExpBuffer(q, "SET DEFAULT %s;\n", PQgetvalue(res, j, 5));
+				if (query->len > 0)
+					appendPQExpBufferChar(query, ',');
+				appendPQExpBuffer(query, "%u", atooid(PQgetvalue(res, j, 4)));
+			}
+		}
+
+		/* Hidden child defaults need their expression dependencies too.  Fetch
+		 * them together instead of a catalog round trip for every column. */
+		if (query->len > 0)
+		{
+			PQExpBuffer depsquery = createPQExpBuffer();
+			PGresult   *deps;
+
+			appendPQExpBuffer(depsquery,
+				"SELECT DISTINCT refclassid, refobjid FROM pg_catalog.pg_depend "
+				"WHERE classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass "
+				"  AND objid IN (%s) ORDER BY refclassid, refobjid", query->data);
+			deps = ExecuteSqlQuery(fout, depsquery->data, PGRES_TUPLES_OK);
+			for (int j = 0; j < PQntuples(deps); j++)
+			{
+				CatalogId id;
+				DumpableObject *dependency;
+
+				id.tableoid = atooid(PQgetvalue(deps, j, 0));
+				id.oid = atooid(PQgetvalue(deps, j, 1));
+				dependency = findObjectByCatalogId(id);
+				if (dependency)
+					addObjectDependency(&repair->dobj, dependency->dumpId);
+			}
+			PQclear(deps);
+			destroyPQExpBuffer(depsquery);
+		}
+		for (int j = 0; j < numObjects; j++)
+			if (objects[j]->objType == DO_EVENT_TRIGGER)
+				addObjectDependency(objects[j], repair->dobj.dumpId);
+
+		ArchiveEntry(fout, nilCatalogId, repair->dobj.dumpId,
+			ARCHIVE_OPTS(.tag = root->dobj.name,
+				.namespace = root->dobj.namespace->dobj.name,
+				.owner = root->rolname,
+				.description = "PARTITION DEFAULTS",
+				.section = SECTION_POST_DATA,
+				.createStmt = q->data));
+		PQclear(res);
+	}
+	destroyPQExpBuffer(q);
 	destroyPQExpBuffer(query);
 }
 
