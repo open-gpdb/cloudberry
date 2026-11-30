@@ -603,8 +603,8 @@ get_rel_infos(ClusterInfo *cluster, DbInfo *dbinfo)
 	 * recognized as an orphan of a 'p' parent in gen_db_file_maps().  Collecting
 	 * the partitioned index here would leave it unmatched in the new cluster.
 	 *
-	 * GPDB: collect only btree indexes for transfer.  Only btree has an on-disk
-	 * format that is binary compatible between the old GPDB cluster and the new
+	 * GPDB: collect only btree indexes for transfer from GPDB 6.  Only btree has
+	 * an on-disk format that is binary compatible between GPDB 6 and the new
 	 * Cloudberry cluster; every other access method (bitmap, gin, gist, spgist,
 	 * hash, brin) must be rebuilt, and new_gpdb_invalidate_indexes() marks them
 	 * invalid with a reindex script.  Filtering by access method here -- rather
@@ -626,12 +626,14 @@ get_rel_infos(ClusterInfo *cluster, DbInfo *dbinfo)
 			 "    JOIN pg_catalog.pg_class irc ON irc.oid = i.indexrelid "
 			 "    JOIN pg_catalog.pg_am iam ON iam.oid = irc.relam "
 			 "  WHERE i.indisvalid AND i.indisready "
-			 "    AND iam.amname = 'btree' "
+			 "%s"
 			 "    AND ic.relkind <> " CppAsString2(RELKIND_PARTITIONED_TABLE) " "
 			 "    AND i.indrelid IN "
 			 "        (SELECT reloid FROM regular_heap "
 			 "         UNION ALL "
-			 "         SELECT reloid FROM toast_heap)) ");
+			 "         SELECT reloid FROM toast_heap)) ",
+			 GET_MAJOR_VERSION(old_cluster.major_version) == 904 ?
+			 "    AND iam.amname = 'btree' " : "");
 
 	/*
 	 * And now we can write the query that retrieves the data we want for each

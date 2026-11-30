@@ -259,8 +259,8 @@ old_GPDB6_check_for_unsupported_sha256_password_hashes(void)
 /*
  * new_gpdb_invalidate_indexes()
  *
- * pg_upgrade can only carry btree indexes over unchanged.  Every other access
- * method has an on-disk format that differs between the old GPDB cluster and
+ * pg_upgrade can only carry GPDB 6 btree indexes over unchanged.  Every other
+ * access method has an on-disk format that differs between the old cluster and
  * the new Cloudberry cluster: bitmap is Greenplum-specific and unmigratable,
  * and gin/gist/spgist/hash/brin all changed format across the underlying
  * PostgreSQL major versions (GPDB6 is 9.4-based, Cloudberry is 14-based).
@@ -281,6 +281,9 @@ new_gpdb_invalidate_indexes(void)
 	FILE	   *script = NULL;
 	bool		found = false;
 	char		output_path[MAXPGPATH];
+
+	if (GET_MAJOR_VERSION(old_cluster.major_version) != 904)
+		return;
 
 	prep_status("Invalidating non-btree indexes in new cluster");
 
