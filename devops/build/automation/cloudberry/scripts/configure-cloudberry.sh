@@ -95,7 +95,7 @@
 #   Export required variables:
 #     export SRC_DIR=/path/to/cloudberry/source
 #   Then run:
-#     ./configure-cloudberry.sh
+#     ./configure-cloudberry.sh [configure options]
 #
 # Exit Codes:
 #   0 - Configuration completed successfully
@@ -174,6 +174,7 @@ fi
 # Configure build
 log_section "Configure"
 execute_cmd ./configure --prefix=${BUILD_DESTINATION} \
+            --without-copy-program \
             --disable-external-fts \
             --enable-gpcloud \
             --enable-ic-proxy \
