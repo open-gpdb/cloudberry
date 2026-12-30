@@ -253,6 +253,31 @@ gen_db_file_maps(DbInfo *old_db, DbInfo *new_db,
 
 
 /*
+ * Older Yezzey reloads created only the files listed in the AO metadata.
+ * The unsuffixed file can be absent if this instance never used segno 0.
+ * Require it for any segno 0 entry, even one reporting no tuples.
+ */
+static bool
+ao_base_file_optional(const RelInfo *rel)
+{
+	if (rel->relkind != RELKIND_RELATION || rel->missing_ao_aux ||
+		(rel->reltype != AO && rel->reltype != AOCS))
+		return false;
+
+	for (int i = 0; i < rel->naosegments; i++)
+	{
+		if (rel->reltype == AO)
+		{
+			if (!rel->aosegments || rel->aosegments[i].segno == 0)
+				return false;
+		}
+		else if (!rel->aocssegments || rel->aocssegments[i].segno == 0)
+			return false;
+	}
+	return true;
+}
+
+/*
  * create_rel_filename_map()
  *
  * fills a file node map structure and returns it in "map".
@@ -310,8 +335,7 @@ create_rel_filename_map(const char *old_data, const char *new_data,
 	map->natts = old_rel->natts;
 	map->type = old_rel->reltype;
 
-	/* An AO table doesn't necessarily have segment 0 at all. */
-	map->missing_seg0_ok = is_appendonly(old_rel->relstorage);
+	map->missing_seg0_ok = ao_base_file_optional(old_rel);
 
 	/* used only for logging and error reporting, old/new are identical */
 	map->nspname = old_rel->nspname;

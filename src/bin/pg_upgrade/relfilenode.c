@@ -9,10 +9,12 @@
 
 #include "postgres_fe.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 
 #include "access/transam.h"
 #include "catalog/pg_class_d.h"
+#include "common/file_perm.h"
 #include "pg_upgrade.h"
 
 #include "access/aomd.h"
@@ -209,17 +211,22 @@ transfer_relfile(FileNameMap *map, const char *type_suffix, bool vm_must_add_fro
 	}
 }
 
-/*
- * GPDB: the body of transfer_relfile(), above, has moved into this function to
- * facilitate the implementation of transfer_ao().
- *
- * Returns true if the segment file was found, and false if it was not. Failures
- * during transfer are fatal. The case where we cannot find the segment-zero
- * file (the one without an extent suffix) for a relation is also fatal, since
- * we expect that to exist for both heap and AO tables in any case.
- *
- * GPDB_UPGRADE_FIXME: verify that AO tables must always have a segment zero.
- */
+/* Replace the target base without truncating a potentially shared inode. */
+static void
+create_empty_ao_base(const char *new_file)
+{
+	int			fd;
+
+	if (unlink(new_file) != 0 && errno != ENOENT)
+		pg_fatal("could not remove file \"%s\": %m\n", new_file);
+	fd = open(new_file, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY,
+			  pg_file_create_mode);
+	if (fd < 0 || close(fd) != 0)
+		pg_fatal("could not create empty AO base file \"%s\": %m\n", new_file);
+	pg_log(PG_VERBOSE, "created empty AO base file \"%s\"\n", new_file);
+}
+
+/* Return whether the source file existed. Transfer failures are fatal. */
 static bool
 transfer_relfile_segment(int segno, FileNameMap *map,
 						 const char *type_suffix, bool vm_must_add_frozenbit)
@@ -228,6 +235,7 @@ transfer_relfile_segment(int segno, FileNameMap *map,
 	char		new_file[MAXPGPATH * 3];
 	char		extent_suffix[65];
 	struct stat statbuf;
+	bool		is_base = (segno == 0 && type_suffix[0] == '\0');
 
 	/*
 	 * Extra indentation is on purpose, to reduce merge conflicts with upstream.
@@ -253,23 +261,30 @@ transfer_relfile_segment(int segno, FileNameMap *map,
 			type_suffix,
 			extent_suffix);
 
-	/* Is it an extent, fsm, or vm file? */
-	if (type_suffix[0] != '\0' || segno != 0)
+	if (!is_base || map->missing_seg0_ok)
 	{
-		/* Did file open fail? */
 		if (stat(old_file, &statbuf) != 0)
 		{
-			/* File does not exist?  That's OK, just return */
-			if (errno == ENOENT)
-				return false;
-			else
+			if (errno != ENOENT)
 				pg_fatal("error while checking for file existence \"%s.%s\" (\"%s\" to \"%s\"): %s\n",
 						map->nspname, map->relname, old_file, new_file,
 						strerror(errno));
+
+			/* Only the unused AO base may be missing, not its directory. */
+			if (is_base)
+			{
+				get_parent_directory(old_file);
+				if (stat(old_file, &statbuf) != 0)
+					pg_fatal("could not stat source directory \"%s\": %m\n", old_file);
+				if (!S_ISDIR(statbuf.st_mode))
+					pg_fatal("source path \"%s\" is not a directory\n", old_file);
+				create_empty_ao_base(new_file);
+			}
+			return false;
 		}
 
-		/* If file is empty, just return */
-		if (statbuf.st_size == 0)
+		/* An existing base must replace the target even when empty. */
+		if (!is_base && statbuf.st_size == 0)
 			return true;
 	}
 
